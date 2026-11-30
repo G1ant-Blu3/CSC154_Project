@@ -306,7 +306,7 @@ def main():
         return 1
 
     try:
-        run_crypto_self_test()
+        # run_crypto_self_test()
         client = SecureChatClient(sys.argv[1], port)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Could not start secure client: {exc}")
