@@ -245,13 +245,11 @@ class SecureChatClient:
             print("Disconnected from server.")
 
     def run(self):
-        # start thread to receive messages
-        recv_thread = threading.Thread(target=receive_msg, args=(client_sock,), daemon=True)
-        recv_thread.start()
-
+        threading.Thread(target=self.receive_messages, daemon=True).start()
+        
         # prompt user to join 
         print("Enter JOIN followed by your username: ", end="", flush=True)
-
+        
         while self.running:
             try:
                 line = input("> ").strip()
@@ -265,7 +263,7 @@ class SecureChatClient:
             try:
                 if command == "JOIN":
                     self.register(arguments.strip())
-                    print("Commands: LIST, MESG <recipient> <message>, QUIT")
+                    print("Commands: JOIN <username>, LIST, MESG <recipient> <message>, QUIT")
                 elif command == "LIST":
                     if not self.registered:
                         print("JOIN a username before requesting the user list.")
