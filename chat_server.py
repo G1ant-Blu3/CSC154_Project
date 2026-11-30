@@ -1,298 +1,352 @@
-# Author: Madison H.
-# TCP chat server using JOIN, LIST, MESG, BCST, LOG, & QUIT commands
-# w/ idle timeout
+# Authors: Madison H. and Carl B.
+# Updated 11/30/2026
 
-import socket 
-import threading 
-import sys
-import os
-import datetime # timestamps 
+# Run:  python chat_server.py 5000
+# Malicious Mode: python chat_server.py 5000 --malicious
 
-# initialize global server state
-MAX_CLIENTS = 10
-IDLE_TIMEOUT = 60
-clients_lock = threading.Lock() # lock for thread safety 
-registered_clients = {} # format will be user:socket
+import argparse
+import base64
+import datetime
+import json
+from pathlib import Path
+import re
+import socket
+import threading
 
-# helper functions for logs
-def get_log_filename(username):
-    # returns filename for a given user
-    return f"{username}_chat.log"
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
-def write_log(username, entry):
-    # appends timestamped entry to user's log 
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    log_line = f"{timestamp} INFO: {entry}\n"
-    filename = get_log_filename(username)
-    with open(filename, "a") as f:
-        f.write(log_line)
+MAX_FRAME_BYTES = 1024 * 1024
+MESSAGE_FIELDS = {
+    "type", "from", "to", "message_number", "timestamp",
+    "encrypted_aes_key", "nonce", "ciphertext", "signature",
+}
+ATTACK_HELP = (
+    "tamper [sender] | recipient USER [sender] | number [sender] | "
+    "misroute USER [sender] | replay [sender] | clear | help"
+)
 
-def read_log(username):
-    # returns full content of log, otherwise default msg
-    filename = get_log_filename(username)
-    if os.path.exists(filename):
-        with open(filename, "r") as f:
-            return f.read()
-    return "No log history found.\n"
 
-def send_msg(conn, msg):
-    # sends message to client socket w/ try-catch 
-    try:
-        conn.sendall((msg + "\n").encode("utf-8"))
-    except Exception as e:
-        print(f"[ERROR] Failed to send message: {e}")
+def encode_message(obj):
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8") + b"\n"
 
-def broadcast(sender, msg):
-    # broadcasts msg to every client but the sender
-    with clients_lock:
-        targets = {u: s for u, s in registered_clients.items() if u != sender}
-    for username, sock in targets.items():
-        send_msg(sock, msg)
 
-# thread handler per client 
-def handle_client(conn, addr):
-    # for every TCP connection, manage registration, commands, and cleanup
-    print(f"Connected w/ {addr}")
+def unique_fields(pairs):
+    # Rejects duplicate JSON keys
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("Duplicate JSON field.")
+        result[name] = value
+    return result
 
-    username = None # will be initialized with JOIN command
 
-    idle_timer = [None]
+def reject_constant(value):
+    raise ValueError("Non-finite JSON number.")
 
-    def reset_idle_timer():
-        # cancels existing timer and starts a new one 
-        if idle_timer[0] is not None:
-            idle_timer[0].cancel()
-        t = threading.Timer(IDLE_TIMEOUT, idle_disconnect)
-        t.daemon = True
-        t.start()
-        idle_timer[0] = t
 
-    def idle_disconnect():
-        # called when IDLE_TIMEOUT elapses w/ no activity
-        nonlocal username
-        print(f"[SERVER] {username or addr}'s session is terminated due to inactivity for {IDLE_TIMEOUT} seconds.")
-        send_msg(conn, "Disconnected due to inactivity.\n Goodbye.")
-        cleanup(username)
-        try:
-            conn.close()
-        except Exception:
-            pass
+class ClientSession:
+    # Creates a connection and registers their credentials
+    def __init__(self, conn):
+        self.conn = conn
+        self.username = None
+        self.public_key = None
+        self.send_lock = threading.Lock()
 
-    def cleanup(user):
-        # remove user and notify other clients
-        nonlocal username
-        if user:
-            with clients_lock:
-                registered_clients.pop(user, None)
-            broadcast(user, f"{user} left the chat.")
-            username = None
-        if idle_timer[0] is not None:
-            idle_timer[0].cancel()
+    def send(self, obj):
+        self.send_frame(encode_message(obj))
 
-    # start timer after connection 
-    reset_idle_timer()
-
-    # command handling try-catch loop 
-    try:
-        buffer = "" # partial TCP segment storage
-
-        while True:
+    def send_frame(self, frame):
+        # Prevent messages from other senders interleaving.
+        with self.send_lock:
             try:
-                data = conn.recv(4096)
-            except Exception as e:
-                print(f"[ERROR] recv failed for {addr}: {e}")
-                break
+                self.conn.sendall(frame)
+            except OSError:
+                self.close() 
+                raise
 
-            if not data:
-                # client closed connection
-                break
+    def close(self):
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conn.close()
 
-            buffer += data.decode("utf-8", errors="replace")
 
-            # process every line in buffer
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                line = line.strip()
-                if not line:
+class ChatServer:
+    def __init__(self, malicious=False, log_dir="secure_logs"):
+        self.malicious = malicious
+        self.log_dir = Path(log_dir)
+        self.clients = {}       
+        self.sessions = set()   
+        self.clients_lock = threading.Lock()
+        self.user_list_lock = threading.Lock()
+        self.log_lock = threading.Lock()
+        self.attack_lock = threading.Lock()
+        self.pending_attack = None
+        self.history = {}       
+        self.stopping = threading.Event()
+
+    def broadcast_users(self):
+        with self.user_list_lock:
+            with self.clients_lock:
+                users = sorted(self.clients)
+                targets = list(self.clients.values())
+            for target in targets:
+                try:
+                    target.send({"type": "user_list", "users": users})
+                except OSError:
+                    pass  
+
+    def register(self, session, obj):
+        if set(obj) != {"type", "username", "public_key"}:
+            raise ValueError("Registration requires only username and public_key.")
+        if session.username is not None:
+            raise ValueError("Already registered on this connection.")
+        username, public_key = obj["username"], obj["public_key"]
+        if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", username):
+            raise ValueError("Username must be 1-32 letters, digits, underscores or hyphens.")
+        if not isinstance(public_key, str) or len(public_key) > 16384:
+            raise ValueError("Expected a full base64-encoded public PEM key.")
+        try:
+            key = serialization.load_pem_public_key(base64.b64decode(public_key, validate=True))
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            raise ValueError("Invalid public key. Send only a base64-encoded public PEM.") from exc
+        if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+            raise ValueError("An RSA public key of at least 2048 bits is required.")
+        with self.clients_lock:
+            if username in self.clients:
+                raise ValueError("Username already taken.")
+            session.username, session.public_key = username, public_key
+            self.clients[username] = session
+        session.send({"type": "registered", "username": username})
+        self.broadcast_users()
+
+    def deliver(self, frame, recipient, action="relay"):
+        with self.clients_lock:
+            target = self.clients.get(recipient)
+        if target is None:
+            raise ValueError("Recipient is not online.")
+        record = {"action": action, "delivery_target": recipient, "envelope": json.loads(frame)}
+        with self.log_lock:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            with (self.log_dir / f"{recipient}_chat.log").open("a", encoding="utf-8") as log:
+                log.write(f"{timestamp} INFO: {json.dumps(record, ensure_ascii=True)}\n")
+        target.send_frame(frame)
+
+    def relay(self, session, obj, frame):
+        if set(obj) != MESSAGE_FIELDS:
+            raise ValueError("Use exactly the documented encrypted message fields.")
+        if obj["from"] != session.username:
+            raise ValueError("Sender must match the registered connection.")
+        recipient = obj["to"]
+        if not isinstance(recipient, str):
+            raise ValueError("Recipient must be a username.")
+        with self.clients_lock:
+            if recipient not in self.clients:
+                raise ValueError("Recipient is not online.")
+        original_frame, original_recipient = frame, recipient
+        action, attack = "relay", None
+        if self.malicious:
+            with self.attack_lock:
+                if self.pending_attack and self.pending_attack[2] in (None, session.username):
+                    attack, self.pending_attack = self.pending_attack, None
+        if attack:
+            frame, recipient, action = self.apply_attack(obj, frame, recipient, attack)
+        self.deliver(frame, recipient, action)
+        if self.malicious and action == "relay":
+            with self.attack_lock:
+                self.history.pop(session.username, None)
+                self.history[session.username] = (original_frame, original_recipient)
+
+    def apply_attack(self, obj, frame, recipient, attack):
+        """Only the explicitly enabled demo path changes encrypted envelopes."""
+        action, target, _ = attack
+        if action == "misroute":
+            return frame, target, action  
+        changed = dict(obj)
+        if action == "tamper":
+            try:
+                ciphertext = bytearray(base64.b64decode(obj["ciphertext"], validate=True))
+                ciphertext[0] ^= 1
+            except (ValueError, TypeError, IndexError) as exc:
+                raise ValueError("Tamper requires nonempty base64 ciphertext.") from exc
+            changed["ciphertext"] = base64.b64encode(ciphertext).decode("ascii")
+        elif action == "recipient":
+            changed["to"] = target  
+        elif action == "number":
+            if type(obj["message_number"]) is not int:
+                raise ValueError("Number demo requires an integer message_number.")
+            changed["message_number"] += 1
+        return encode_message(changed), recipient, action
+
+    def process(self, session, obj, frame):
+        kind = obj.get("type")
+        if kind == "register":
+            self.register(session, obj)
+        elif kind == "quit":
+            session.send({"type": "bye"})
+            return False
+        elif session.username is None:
+            raise ValueError("Register a username and public key first.")
+        elif kind == "list":
+            with self.user_list_lock:
+                with self.clients_lock:
+                    users = sorted(self.clients)
+                session.send({"type": "user_list", "users": users})
+        elif kind == "key_request":
+            username = obj.get("username")
+            if not isinstance(username, str):
+                raise ValueError("Key request requires a username.")
+            with self.clients_lock:
+                target = self.clients.get(username)
+                public_key = target.public_key if target else None
+            if public_key is None:
+                raise ValueError("Unknown user.")
+            session.send({"type": "key_response", "username": username, "public_key": public_key})
+        elif kind == "message":
+            self.relay(session, obj, frame)
+        else:
+            raise ValueError("Unknown message type.")
+        return True
+
+    def handle_client(self, session):
+        buffer = bytearray()
+        try:
+            while not self.stopping.is_set():
+                try:
+                    data = session.conn.recv(4096)
+                except socket.timeout:
                     continue
-                reset_idle_timer()
-                print(f"[{addr}] Received: {line}")
-
-            try:
-                parts = line.split(" ", 2) # split into at least 3 tokens
-                command = parts[0].upper()
-
-                # JOIN command
-                if command == "JOIN":
-                    if len(parts) < 2:
-                        send_msg(conn, "Usage: JOIN <username>")
-                        continue
-
-                    user = parts[1]
-
-                    # check if already registered on this connection 
-                    if username is not None:
-                        print(f"[SERVER] {user} is already registered.\n Duplicate JOIN discarded.")
-                        send_msg(conn, f"Already registered as {username}")
-                        continue
-
-                    with clients_lock:
-                        if len(registered_clients) >= MAX_CLIENTS:
-                            print(f"[SERVER] Too many users: rejecting {user}")
-                            send_msg(conn, "Too many users.")
-                            conn.close()
-                            return
-
-                        if user in registered_clients:
-                            send_msg(conn, "Username already taken. Choose another.")
-                            continue
-
-                        registered_clients[user] = conn
-                        username = user
-                
-                    print(f"[SERVER] {username} joined the chatroom.")
-                    broadcast(username, f"{username} has joined the chatroom.")
-                    # shows the new client the current list of users in the server
-                    with clients_lock:
-                        user_list = ", ".join(registered_clients.keys())
-                    send_msg(conn, f"Current users: {user_list}")
-
-                # LIST command
-                elif command == "LIST":
-                    if username is None:
-                        print(f"[SERVER] Unregistered user at {addr} sent MESG.")
-                        send_msg(conn, "Unregistered user. Please use 'JOIN <username>'")
-                        continue
-
-                    with clients_lock:
-                        user_list = ",".join(registered_clients.keys())
-                    send_msg(conn, user_list)
-
-                # MESG command
-                elif command == "MESG":
-                    if username is None:
-                        print(f"[SERVER] Unregistered user at {addr} sent MESG.")
-                        send_msg(conn, "Unregistered user. Please use 'JOIN <username>'")
-                        continue 
-
-                    if len(parts) < 3:
-                        send_msg(conn, "Usage: MESG <username> <message>")
-                        continue
-
-                    # declare message and recipient
-                    target = parts[1]
-                    message = parts[2]
-
-                    with clients_lock:
-                        target_sock = registered_clients.get(target)
-
-                    if target_sock is None:
-                        print(f"[SERVER] Unknown recipient '{target}' for MESG.")
-                        send_msg(conn, "Unknown recipent.")
-                        continue
-
-                    # deliver message to recipient
-                    send_msg(target_sock, f"{username} is sending you a message.")
-                    send_msg(target_sock, f"{username}: {message}")
-                
-                    # append to both users' logs 
-                    write_log(username, f"Message sent by {username} to {target} - \"{message}\"")
-                    write_log(target, f"Message received by {target} from {username} - \"{message}\"")
-
-                # BCST command
-                elif command == "BCST":
-                    if username is None:
-                        send_msg(conn, "Unregistered user. Please use 'JOIN <username>'")
-                        continue 
-
-                    if len(parts) < 2:
-                        send_msg(conn, "Usage: BCST <message>")
-                        continue
-
-                    message = line[5:].strip() # everything after "BCST"
-
-                    print(f"[SERVER] {username} is sending a broadcast")
-                    send_msg(conn, f"{username} is sending a broadcast.\n {username}: {message}")
-                    broadcast(username, f"{username} is broadcasting a message.\n{username}: {message}")
-
-                    # log broadcast to sender only
-                    write_log(username, f"Broadcast sent by {username} - \"{message}\"")
-
-                # LOG command
-                elif command == "LOG":
-                    if username is None:
-                        send_msg(conn, "Unregistered user. Please use 'JOIN <username>'")
-                        continue
-
-                    history = read_log(username)
-                    send_msg(conn, history)
-
-                # QUIT command
-                elif command == "QUIT":
-                    if username is not None:
-                        print(f"[SERVER] {username} is leaving the chat server.")
-                        send_msg(conn, f"{username} is leaving the chat server.")
-                    
-                    else:
-                        print(f"[SERVER] Unregistered user as {addr} is leaving the chat server.")
-
-                    cleanup(username)
-                    conn.close()
+                if not data:
                     return
-
-                # unknown commands
-                else:
-                    if username is not None:
-                        print(f"[SERVER] Unknown message '{command}' sent by {username}.")
-                        send_msg(conn, "Unknown message.")
-
-                    else:
-                        send_msg(conn, "Unknown message. Please use 'JOIN <username>'")
-            
-            except Exception as e:
-                print(f"[ERROR] Exception handling command from {addr}: {e}")
-                send_msg(conn, "Unknown message.")
-
-    except Exception as e:
-        print(f"[ERROR] Exception in client handler for {addr}: {e}")
-
-    finally:
-        # clean up if loop exits for any reason 
-        cleanup(username)
-        try:
-            conn.close()
-        except Exception:
+                buffer.extend(data)
+                while b"\n" in buffer:
+                    line, _, buffer = buffer.partition(b"\n")
+                    if len(line) > MAX_FRAME_BYTES:
+                        session.send({"type": "error", "error": "Message frame too large."})
+                        return
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields,
+                                         parse_constant=reject_constant)
+                        if not isinstance(obj, dict):
+                            raise ValueError("Expected a JSON object.")
+                        if not self.process(session, obj, bytes(line) + b"\n"):
+                            return
+                    except (UnicodeError, json.JSONDecodeError, RecursionError):
+                        session.send({"type": "error", "error": "Invalid UTF-8 JSON object."})
+                    except ValueError as exc:
+                        session.send({"type": "error", "error": str(exc)})
+                    except OSError:
+                        session.send({"type": "error", "error": "Could not record or deliver message."})
+                if len(buffer) > MAX_FRAME_BYTES:
+                    session.send({"type": "error", "error": "Message frame too large."})
+                    return
+        except OSError:
             pass
+        finally:
+            with self.clients_lock:
+                removed = self.clients.get(session.username) is session
+                if removed:
+                    del self.clients[session.username]
+                self.sessions.discard(session)
+                with self.attack_lock:
+                    if removed:
+                        self.history.pop(session.username, None)
+            session.close()
+            if removed and not self.stopping.is_set():
+                self.broadcast_users()
+
+    def admin_command(self, line):
+        if not self.malicious:
+            raise ValueError("Start with --malicious to enable attack demonstrations.")
+        parts = line.split()
+        if not parts:
+            return ""
+        command = parts[0].lower()
+        if command == "help" and len(parts) == 1:
+            return ATTACK_HELP
+        if command == "clear" and len(parts) == 1:
+            with self.attack_lock:
+                self.pending_attack = None
+            return "Pending attack cleared."
+        if command == "replay" and len(parts) in (1, 2):
+            with self.attack_lock:
+                sender = parts[1] if len(parts) == 2 else next(reversed(self.history), None)
+                previous = self.history.get(sender)
+            if previous is None:
+                raise ValueError("No previously relayed original message for that sender.")
+            self.deliver(previous[0], previous[1], "replay")
+            return "Replayed original message."
+        if command in ("tamper", "number") and len(parts) in (1, 2):
+            target, sender = None, parts[1] if len(parts) == 2 else None
+        elif command in ("recipient", "misroute") and len(parts) in (2, 3):
+            target, sender = parts[1], parts[2] if len(parts) == 3 else None
+            with self.clients_lock:
+                if target not in self.clients:
+                    raise ValueError("Attack target must be online.")
+        else:
+            raise ValueError(ATTACK_HELP)
+        with self.attack_lock:
+            self.pending_attack = (command, target, sender)
+        return f"Armed {command} for next message from {sender or 'any sender'}."
+
+    def admin_console(self):
+        print("Malicious demo commands (server terminal only): " + ATTACK_HELP, flush=True)
+        while not self.stopping.is_set():
+            try:
+                line = input()
+            except EOFError:
+                return
+            try:
+                print(self.admin_command(line), flush=True)
+            except (ValueError, OSError) as exc:
+                print(f"Demo error: {exc}", flush=True)
+
+    def serve(self, port):
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("0.0.0.0", port))
+            listener.listen()
+            print("Secure chat server started.", flush=True)
+            print(f"Listening on port {port}; logs: {self.log_dir}", flush=True)
+            if self.malicious:
+                threading.Thread(target=self.admin_console, daemon=True).start()
+            try:
+                while True:
+                    conn, _ = listener.accept()
+                    conn.settimeout(1.0) 
+                    session = ClientSession(conn)
+                    with self.clients_lock:
+                        self.sessions.add(session)
+                    threading.Thread(target=self.handle_client, args=(session,), daemon=True).start()
+            finally:
+                self.stopping.set()
+                with self.clients_lock:
+                    sessions = list(self.sessions)
+                for session in sessions:
+                    session.close()
 
 
-# MAIN function 
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("usage: python chat_server.py <server port>")
-        sys.exit(1)
-
-    port = int(sys.argv[1])
-
-    # create TCP/IP socket
-    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("port", type=int, help="TCP port, for example 5000")
+    parser.add_argument("--malicious", action="store_true", help="enable local attack-demonstration commands")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
     try:
-        server_sock.bind(("", port))
-    except Exception as e:
-        print(f"ERROR: bind failed on port {port}: {e}")
-        sys.exit(1)
+        ChatServer(malicious=args.malicious).serve(args.port)
+    except KeyboardInterrupt:
+        print("\nServer stopped.", flush=True)
+    except OSError as exc:
+        parser.exit(1, f"Server error: {exc}\n")
 
-    server_sock.listen(20)
-    print("Chat server started.")
 
-    # accept loop to create thread for every client connection 
-    while True:
-        try:
-            conn, addr = server_sock.accept()
-        except Exception as e:
-            print(f"ERROR: accept() failed.")
-            continue
-
-        t = threading.Thread(target=handle_client, args=(conn, addr), daemon=True)
-        t.start()
+if __name__ == "__main__":
+    main()
