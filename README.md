@@ -89,7 +89,7 @@ number, and misrouting attacks. It is not required for normal chat use.
 Start the server in malicious mode:
 
 ```powershell
-python chat_server.py 5000 --malicious
+python chat_server.py <port> --malicious
 ```
 
 The server terminal supports these commands:
